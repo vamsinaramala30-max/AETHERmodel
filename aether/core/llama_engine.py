@@ -18,6 +18,7 @@ Design guarantees:
 """
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import threading
@@ -83,6 +84,7 @@ class LlamaCppEngine:
         n_ctx: int = 4096,
         n_threads: Optional[int] = None,
         n_gpu_layers: Optional[int] = None,
+        n_batch: int = 256,
         verbose: bool = False,
     ):
         """
@@ -116,10 +118,11 @@ class LlamaCppEngine:
         self._n_ctx = n_ctx
         self._n_threads = resolved_threads
         self._n_gpu_layers = resolved_gpu_layers
+        self._n_batch = n_batch
 
         logger.info(
             f"Loading GGUF model: {model_path} | "
-            f"ctx={n_ctx} threads={resolved_threads} gpu_layers={resolved_gpu_layers}"
+            f"ctx={n_ctx} batch={n_batch} threads={resolved_threads} gpu_layers={resolved_gpu_layers}"
         )
         self.state = EngineState.LOADING
         self.load_started_at = time.time()
@@ -129,6 +132,7 @@ class LlamaCppEngine:
             self._llm = Llama(
                 model_path=model_path,
                 n_ctx=n_ctx,
+                n_batch=n_batch,
                 n_threads=resolved_threads,
                 n_gpu_layers=resolved_gpu_layers,
                 verbose=verbose,
@@ -348,6 +352,7 @@ class LlamaCppEngine:
             "architecture": "qwen2",
             "quantization": "Q4_K_M",
             "n_ctx": self._n_ctx,
+            "n_batch": self._n_batch,
             "n_threads": self._n_threads,
             "n_gpu_layers": self._n_gpu_layers,
             "error": self.error,
@@ -361,6 +366,7 @@ class LlamaCppEngine:
                 self._llm = None
             self.state = EngineState.UNINITIALIZED
             self.error = None
+        gc.collect()
 
 
 # ---------------------------------------------------------------------------
@@ -376,8 +382,9 @@ class LlamaEngineManager:
     def get_engine(
         cls,
         model_path: Optional[str] = None,
-        n_ctx: int = 4096,
+        n_ctx: Optional[int] = None,
         n_threads: Optional[int] = None,
+        n_batch: Optional[int] = None,
     ) -> LlamaCppEngine:
         with cls._lock:
             if cls._instance is None or cls._instance.state != EngineState.READY:
@@ -385,8 +392,9 @@ class LlamaEngineManager:
                 target_path = model_path or settings.model.gguf_model_path
                 cls._instance = LlamaCppEngine(
                     model_path=target_path,
-                    n_ctx=n_ctx,
+                    n_ctx=n_ctx if n_ctx is not None else settings.model.context_length,
                     n_threads=n_threads or settings.model.n_threads,
+                    n_batch=n_batch if n_batch is not None else settings.model.n_batch,
                 )
             return cls._instance
 

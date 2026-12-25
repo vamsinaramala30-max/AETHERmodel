@@ -78,11 +78,16 @@ class MemoryStore:
         db_path: str,
         embedding_model: str = "BAAI/bge-small-en-v1.5",
         relevance_threshold: float = 0.35,
+        shared_embedder: Optional[object] = None,
+        shared_client: Optional[object] = None,
     ):
         self._db_path = db_path
         self._embedding_model = embedding_model
         self._relevance_threshold = relevance_threshold
-        # Cache per-user RetrievalEngine instances to avoid re-loading the embedder
+        # Reuse a single embedder and ChromaDB client across all user collections
+        # to prevent unbounded per-user RAM growth.
+        self._shared_embedder = shared_embedder
+        self._shared_client = shared_client
         self._engines: dict[str, RetrievalEngine] = {}
 
     # ------------------------------------------------------------------
@@ -91,19 +96,27 @@ class MemoryStore:
 
     def _engine_for(self, user_id: str) -> RetrievalEngine:
         """
-        Lazily create a RetrievalEngine for a user, reusing if already created.
+        Lazily create a RetrievalEngine for a user, reusing the shared embedder
+        and ChromaDB client across all users.
         Collection name is prefixed to avoid collision with the knowledge collection.
         """
         if user_id not in self._engines:
             # Sanitize user_id for use as a ChromaDB collection name
             safe_uid = re.sub(r"[^a-zA-Z0-9_-]", "_", user_id)[:40]
             collection_name = f"memory_{safe_uid}"
-            self._engines[user_id] = RetrievalEngine(
+            engine = RetrievalEngine(
                 db_path=self._db_path,
                 embedding_model=self._embedding_model,
                 collection_name=collection_name,
                 relevance_threshold=self._relevance_threshold,
+                embedder=self._shared_embedder,
+                client=self._shared_client,
             )
+            if self._shared_embedder is None:
+                self._shared_embedder = engine.embedder
+            if self._shared_client is None:
+                self._shared_client = engine.client
+            self._engines[user_id] = engine
             logger.info(f"Memory engine created for user='{user_id}' collection='{collection_name}'")
         return self._engines[user_id]
 
