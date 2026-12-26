@@ -12,7 +12,12 @@ for p in [root_dir, src_dir]:
     if p not in sys.path:
         sys.path.insert(0, p)
 
-PORT = int(os.environ.get("AETHER_MODEL_PORT", os.environ.get("AETHER_PORT", 5002)))
+PORT = int(
+    os.environ.get("AETHER_MODEL_PORT")
+    or os.environ.get("AETHER_PORT")
+    or os.environ.get("PORT")
+    or "5002"
+)
 HOST = os.environ.get("AETHER_MODEL_HOST", os.environ.get("AETHER_HOST", "0.0.0.0"))
 
 def ensure_model_weights():
