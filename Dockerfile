@@ -13,7 +13,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt ./
 # Configure CMake flags for ARM64 / Ampere A1 (Neoverse N1) CPU compatibility
 ENV CMAKE_ARGS="-DGGML_NATIVE=OFF"
-RUN pip install --no-cache-dir -r requirements.txt
+# Install CPU-only PyTorch first to avoid multi-GB CUDA wheel bloat on Linux
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \
+    && pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt \
+    && python -c "import torch, chromadb; assert torch.version.cuda is None and not torch.cuda.is_available(), f'CUDA detected: {torch.version.cuda}'"
 
 COPY . ./
 

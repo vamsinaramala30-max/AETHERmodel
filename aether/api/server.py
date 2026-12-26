@@ -19,6 +19,7 @@ import hmac
 import json
 import logging
 import os
+import weakref
 import sys
 import threading
 import time
@@ -1056,6 +1057,64 @@ class EmbeddingRequest(BaseModel):
     model: Optional[str] = None
 
 
+_rag_init_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_rag_init_lock() -> asyncio.Lock:
+    """Return an asyncio.Lock scoped to the currently running event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _rag_init_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _rag_init_locks[loop] = lock
+    return lock
+
+
+def _build_rag_components(
+    existing_retrieval: Optional[RetrievalEngine],
+    existing_memory: Optional[MemoryStore],
+) -> tuple[RetrievalEngine, MemoryStore]:
+    """Synchronously construct RetrievalEngine + shared MemoryStore (run in worker thread)."""
+    retrieval = existing_retrieval
+    if retrieval is None:
+        os.makedirs(settings.retrieval.db_path, exist_ok=True)
+        retrieval = RetrievalEngine(
+            db_path=settings.retrieval.db_path,
+            embedding_model=settings.retrieval.embedding_model,
+            collection_name=settings.retrieval.knowledge_collection,
+            relevance_threshold=settings.retrieval.relevance_threshold,
+        )
+    memory = existing_memory
+    if memory is None:
+        memory = MemoryStore(
+            db_path=settings.retrieval.db_path,
+            embedding_model=settings.retrieval.embedding_model,
+            relevance_threshold=0.35,
+            shared_embedder=retrieval.embedder,
+            shared_client=retrieval.client,
+        )
+    return retrieval, memory
+
+
+async def _ensure_rag_initialized() -> None:
+    """Non-blocking, loop-safe, race-free lazy initializer for RAG + shared MemoryStore."""
+    global _retrieval_engine, _memory_store
+    if _retrieval_engine is not None and _memory_store is not None:
+        return
+    async with _get_rag_init_lock():
+        if _retrieval_engine is not None and _memory_store is not None:
+            return
+        retrieval, memory = await asyncio.to_thread(
+            _build_rag_components,
+            _retrieval_engine,
+            _memory_store,
+        )
+        _retrieval_engine = retrieval
+        _memory_store = memory
+
+
 @app.post("/embedding")
 @app.post("/v1/embeddings")
 @app.post("/api/embeddings")
@@ -1065,13 +1124,7 @@ async def create_embedding(req: EmbeddingRequest, request: Request):
 
     if _retrieval_engine is None:
         try:
-            os.makedirs(settings.retrieval.db_path, exist_ok=True)
-            _retrieval_engine = RetrievalEngine(
-                db_path=settings.retrieval.db_path,
-                embedding_model=settings.retrieval.embedding_model,
-                collection_name=settings.retrieval.knowledge_collection,
-                relevance_threshold=settings.retrieval.relevance_threshold,
-            )
+            await _ensure_rag_initialized()
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"Embedding engine unavailable: {exc}")
 
