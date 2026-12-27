@@ -40,6 +40,8 @@ class RetrievalEngine:
         embedding_model: str = "BAAI/bge-small-en-v1.5",
         collection_name: str = "knowledge",
         relevance_threshold: float = 0.55,
+        embedder: Optional[object] = None,
+        client: Optional[object] = None,
     ):
         """
         Args:
@@ -47,16 +49,26 @@ class RetrievalEngine:
             embedding_model:      SentenceTransformer model name/path.
             collection_name:      ChromaDB collection to use for this engine instance.
             relevance_threshold:  Minimum cosine similarity to count a chunk as evidence.
+            embedder:             Optional shared SentenceTransformer instance (avoids duplicate RAM).
+            client:               Optional shared ChromaDB PersistentClient instance.
         """
         try:
-            from sentence_transformers import SentenceTransformer
-            import chromadb
+            if embedder is not None:
+                self.embedder = embedder
+            else:
+                from sentence_transformers import SentenceTransformer
 
-            logger.info(f"Loading embedding model: {embedding_model}")
-            self.embedder = SentenceTransformer(embedding_model)
+                logger.info(f"Loading embedding model: {embedding_model}")
+                self.embedder = SentenceTransformer(embedding_model)
 
-            logger.info(f"Opening ChromaDB at: {db_path}")
-            self.client = chromadb.PersistentClient(path=db_path)
+            if client is not None:
+                self.client = client
+            else:
+                import chromadb
+
+                logger.info(f"Opening ChromaDB at: {db_path}")
+                self.client = chromadb.PersistentClient(path=db_path)
+
             self.collection = self.client.get_or_create_collection(
                 name=collection_name,
                 metadata={"hnsw:space": "cosine"},  # cosine distance metric
@@ -65,7 +77,7 @@ class RetrievalEngine:
             self.relevance_threshold = relevance_threshold
             logger.info(
                 f"RetrievalEngine ready | collection='{collection_name}' "
-                f"| threshold={relevance_threshold}"
+                f"| threshold={relevance_threshold} | shared_embedder={embedder is not None}"
             )
         except ImportError as exc:
             raise ImportError(

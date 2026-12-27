@@ -34,8 +34,10 @@ class ModelConfig:
         int(os.environ["AETHER_N_THREADS"]) if "AETHER_N_THREADS" in os.environ else None
     )
     # KV-cache context window in tokens.
-    # 4096 is safe for Qwen2.5-1.5B Q4_K_M on 6 GB.
+    # 4096 is safe for Qwen2.5-1.5B Q4_K_M on 6 GB; lower (e.g. 2048) reduces KV-cache RAM.
     context_length: int = int(os.environ.get("AETHER_CTX_LEN", "4096"))
+    # Prompt evaluation batch size (256 reduces peak scratch RAM vs llama.cpp default 512).
+    n_batch: int = int(os.environ.get("AETHER_N_BATCH", "256"))
 
     # ── HuggingFace path (FALLBACK — set AETHER_USE_HF=1 to enable) ──
     # HuggingFace model ID referenced as the GGUF source / for eval scripts.

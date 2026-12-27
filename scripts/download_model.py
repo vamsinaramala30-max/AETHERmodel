@@ -13,6 +13,7 @@ Set AETHER_GGUF_PATH to override the save path.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import sys
 import urllib.request
@@ -25,6 +26,8 @@ RECOMMENDED_MODELS = {
         "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
         "description": "~1.0 GB on disk, ~1.4 GB RAM. Recommended for 6 GB systems.",
         "size_gb": 1.0,
+        "expected_sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+        "expected_size_bytes": 1117320736,
     },
     "Qwen2.5-3B-Instruct": {
         "repo_id": "Qwen/Qwen2.5-3B-Instruct-GGUF",
@@ -56,7 +59,35 @@ def list_models():
     print()
 
 
-def download_model(model_key: str, output_path: Path):
+def compute_sha256(file_path: Path) -> str:
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_file_integrity(
+    file_path: Path,
+    expected_sha256: str | None = None,
+    expected_size_bytes: int | None = None,
+) -> dict:
+    if not file_path.exists():
+        raise FileNotFoundError(f"Model file not found: {file_path}")
+    actual_size = file_path.stat().st_size
+    if expected_size_bytes is not None and actual_size != expected_size_bytes:
+        raise ValueError(
+            f"Model size mismatch for {file_path}: expected {expected_size_bytes} bytes, got {actual_size}"
+        )
+    actual_sha = compute_sha256(file_path)
+    if expected_sha256 is not None and actual_sha.lower() != expected_sha256.lower():
+        raise ValueError(
+            f"Model SHA-256 mismatch for {file_path}: expected {expected_sha256}, got {actual_sha}"
+        )
+    return {"path": str(file_path), "size_bytes": actual_size, "sha256": actual_sha, "verified": True}
+
+
+def download_model(model_key: str, output_path: Path, skip_verify: bool = False):
     info = RECOMMENDED_MODELS.get(model_key)
     if not info:
         print(f"Unknown model: {model_key}")
@@ -84,6 +115,13 @@ def download_model(model_key: str, output_path: Path):
         if Path(path) != output_path:
             import shutil
             shutil.move(path, output_path)
+        if not skip_verify:
+            verify_file_integrity(
+                output_path,
+                expected_sha256=info.get("expected_sha256"),
+                expected_size_bytes=info.get("expected_size_bytes"),
+            )
+            print(f"✓ SHA-256 & byte-size verified for: {output_path}")
         print(f"\n✓ Model saved to: {output_path}")
         return
     except ImportError:
@@ -106,6 +144,13 @@ def download_model(model_key: str, output_path: Path):
 
     try:
         urllib.request.urlretrieve(url, str(output_path), reporthook=_progress)
+        if not skip_verify:
+            verify_file_integrity(
+                output_path,
+                expected_sha256=info.get("expected_sha256"),
+                expected_size_bytes=info.get("expected_size_bytes"),
+            )
+            print(f"\n✓ SHA-256 & byte-size verified for: {output_path}")
         print(f"\n\n✓ Model saved to: {output_path}")
     except Exception as exc:
         print(f"\n✗ Download failed: {exc}")
@@ -132,6 +177,10 @@ def main():
         "--list-models", action="store_true",
         help="List available models and exit",
     )
+    parser.add_argument(
+        "--verify-only", action="store_true",
+        help="Verify SHA-256 and byte-size of existing file and exit",
+    )
     args = parser.parse_args()
 
     if args.list_models:
@@ -139,11 +188,27 @@ def main():
         return
 
     output_path = Path(os.environ.get("AETHER_GGUF_PATH", args.output))
+    info = RECOMMENDED_MODELS[args.model]
+
+    if args.verify_only:
+        res = verify_file_integrity(
+            output_path,
+            expected_sha256=info.get("expected_sha256"),
+            expected_size_bytes=info.get("expected_size_bytes"),
+        )
+        print(f"✓ Verified: size={res['size_bytes']} sha256={res['sha256']}")
+        return
 
     if output_path.exists():
         size_mb = output_path.stat().st_size / (1024 * 1024)
         print(f"Model already exists at {output_path} ({size_mb:.0f} MB).")
-        print("Delete it first or use --output to specify a different path.")
+        if info.get("expected_sha256") or info.get("expected_size_bytes"):
+            verify_file_integrity(
+                output_path,
+                expected_sha256=info.get("expected_sha256"),
+                expected_size_bytes=info.get("expected_size_bytes"),
+            )
+            print("✓ Existing model integrity verified.")
         return
 
     download_model(args.model, output_path)

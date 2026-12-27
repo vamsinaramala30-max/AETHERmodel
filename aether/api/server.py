@@ -15,9 +15,11 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import os
+import weakref
 import sys
 import threading
 import time
@@ -124,8 +126,22 @@ _MAX_PROMPT_LEN = int(os.environ.get("AETHER_MAX_PROMPT_CHARS", "32768"))
 _MODEL_API_KEY = os.environ.get("AETHER_MODEL_API_KEY", "").strip()
 
 def _verify_auth(request: Request) -> None:
-    """Validate internal API key authentication between BAC and MODEL if configured."""
-    if not _MODEL_API_KEY:
+    """Validate internal API key authentication between BAC and MODEL.
+
+    Fail-closed in production when AETHER_MODEL_API_KEY is unset, and uses
+    constant-time comparison to prevent timing side channels.
+    """
+    expected_key = os.environ.get("AETHER_MODEL_API_KEY", _MODEL_API_KEY).strip()
+    env_name = os.environ.get("AETHER_ENV", "production").strip().lower()
+    if not expected_key:
+        if env_name == "production":
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "MODEL_AUTH_NOT_CONFIGURED",
+                    "message": "AETHER_MODEL_API_KEY must be configured in production.",
+                },
+            )
         return
     auth_header = request.headers.get("Authorization", "")
     key_header = request.headers.get("X-Aether-Model-Key", "")
@@ -134,7 +150,7 @@ def _verify_auth(request: Request) -> None:
         token = auth_header[7:].strip()
     elif key_header:
         token = key_header.strip()
-    if token != _MODEL_API_KEY:
+    if not token or not hmac.compare_digest(token.encode("utf-8"), expected_key.encode("utf-8")):
         raise HTTPException(
             status_code=401,
             detail={"code": "UNAUTHORIZED", "message": "Invalid or missing model service API key"},
@@ -160,9 +176,16 @@ app = FastAPI(
     version="4.0.0",
 )
 
+_RAW_CORS = os.environ.get("AETHER_CORS_ORIGINS", "").strip()
+_ALLOWED_ORIGINS = (
+    [o.strip() for o in _RAW_CORS.split(",") if o.strip()]
+    if _RAW_CORS
+    else ([] if os.environ.get("AETHER_ENV", "production").strip().lower() == "production" else ["*"])
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -212,22 +235,27 @@ async def startup_event():
 
     # ── Optional components (degrade gracefully on failure) ──
 
-    try:
-        os.makedirs(settings.retrieval.db_path, exist_ok=True)
-        _retrieval_engine = RetrievalEngine(
-            db_path=settings.retrieval.db_path,
-            embedding_model=settings.retrieval.embedding_model,
-            collection_name=settings.retrieval.knowledge_collection,
-            relevance_threshold=settings.retrieval.relevance_threshold,
-        )
-        _memory_store = MemoryStore(
-            db_path=settings.retrieval.db_path,
-            embedding_model=settings.retrieval.embedding_model,
-            relevance_threshold=0.35,
-        )
-        logger.info("Retrieval + Memory engines ready")
-    except Exception as exc:
-        logger.warning(f"Retrieval/Memory unavailable: {exc} — continuing without RAG")
+    if os.environ.get("AETHER_LAZY_RAG", "0") == "1":
+        logger.info("AETHER_LAZY_RAG=1 active: Retrieval/Memory will initialize on first request")
+    else:
+        try:
+            os.makedirs(settings.retrieval.db_path, exist_ok=True)
+            _retrieval_engine = RetrievalEngine(
+                db_path=settings.retrieval.db_path,
+                embedding_model=settings.retrieval.embedding_model,
+                collection_name=settings.retrieval.knowledge_collection,
+                relevance_threshold=settings.retrieval.relevance_threshold,
+            )
+            _memory_store = MemoryStore(
+                db_path=settings.retrieval.db_path,
+                embedding_model=settings.retrieval.embedding_model,
+                relevance_threshold=0.35,
+                shared_embedder=_retrieval_engine.embedder,
+                shared_client=_retrieval_engine.client,
+            )
+            logger.info("Retrieval + Memory engines ready (shared embedder & client)")
+        except Exception as exc:
+            logger.warning(f"Retrieval/Memory unavailable: {exc} — continuing without RAG")
 
     try:
         tasks_db = os.path.join(_ROOT, "data", "tasks.db")
@@ -866,8 +894,9 @@ async def stream_generate(req: GenerateRequest, request: Request):
 
 @app.post("/model/load")
 @app.post("/v1/model/load")
-async def load_model():
+async def load_model(request: Request):
     """Explicitly trigger model loading (warmup)."""
+    _verify_auth(request)
     await _ensure_model_loaded()
     return _model_status.to_dict()
 
@@ -877,12 +906,13 @@ async def load_model():
 # ---------------------------------------------------------------------------
 
 @app.post("/v1/agent/stream")
-async def agent_stream(req: AgentRequest):
+async def agent_stream(req: AgentRequest, request: Request):
     """
     [DEPRECATED FOR APPLICATION ORCHESTRATION]
     Central application orchestration is authoritative in AETHER_CORE (AETHER_BAC).
     This endpoint is preserved for model research evaluation and legacy test harness.
     """
+    _verify_auth(request)
     logger.warning(
         "[DEPRECATION] /v1/agent/stream invoked on AETHER_MODEL. "
         "Application-level agent orchestration belongs to AETHER_CORE in AETHER_BAC."
@@ -927,12 +957,13 @@ async def agent_stream(req: AgentRequest):
 
 
 @app.post("/v1/agent")
-async def agent_endpoint(req: AgentRequest):
+async def agent_endpoint(req: AgentRequest, request: Request):
     """
     [DEPRECATED FOR APPLICATION ORCHESTRATION]
     Central application orchestration is authoritative in AETHER_CORE (AETHER_BAC).
     This endpoint is preserved for model research evaluation and legacy test harness.
     """
+    _verify_auth(request)
     logger.warning(
         "[DEPRECATION] /v1/agent invoked on AETHER_MODEL. "
         "Application-level agent orchestration belongs to AETHER_CORE in AETHER_BAC."
@@ -982,12 +1013,13 @@ async def agent_endpoint(req: AgentRequest):
 # ---------------------------------------------------------------------------
 
 @app.post("/v1/memory/remember", deprecated=True)
-async def remember(req: RememberRequest, response: Response):
+async def remember(req: RememberRequest, request: Request, response: Response):
     """
     [DEPRECATED — P3V-002 / P3-ARC-001] Legacy Python memory endpoint.
     Conversational memory and RAG are authoritatively handled by AETHER_BAC
     via PostgreSQL and pgvector. Maintained for backwards compatibility.
     """
+    _verify_auth(request)
     response.headers["Deprecation"] = "true"
     response.headers["X-Aether-Authoritative-Service"] = "AETHER_BAC"
     if _memory_store is None:
@@ -997,7 +1029,8 @@ async def remember(req: RememberRequest, response: Response):
 
 
 @app.post("/v1/knowledge/index")
-async def index_document(req: IndexDocumentRequest):
+async def index_document(req: IndexDocumentRequest, request: Request):
+    _verify_auth(request)
     if _retrieval_engine is None:
         raise HTTPException(status_code=503, detail="Retrieval engine not available")
     doc_id = _retrieval_engine.add_document(
@@ -1007,7 +1040,8 @@ async def index_document(req: IndexDocumentRequest):
 
 
 @app.get("/v1/knowledge/count")
-async def knowledge_count():
+async def knowledge_count(request: Request):
+    _verify_auth(request)
     if _retrieval_engine is None:
         raise HTTPException(status_code=503, detail="Retrieval engine not available")
     return {"count": _retrieval_engine.collection_count()}
@@ -1023,6 +1057,64 @@ class EmbeddingRequest(BaseModel):
     model: Optional[str] = None
 
 
+_rag_init_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_rag_init_lock() -> asyncio.Lock:
+    """Return an asyncio.Lock scoped to the currently running event loop."""
+    loop = asyncio.get_running_loop()
+    lock = _rag_init_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _rag_init_locks[loop] = lock
+    return lock
+
+
+def _build_rag_components(
+    existing_retrieval: Optional[RetrievalEngine],
+    existing_memory: Optional[MemoryStore],
+) -> tuple[RetrievalEngine, MemoryStore]:
+    """Synchronously construct RetrievalEngine + shared MemoryStore (run in worker thread)."""
+    retrieval = existing_retrieval
+    if retrieval is None:
+        os.makedirs(settings.retrieval.db_path, exist_ok=True)
+        retrieval = RetrievalEngine(
+            db_path=settings.retrieval.db_path,
+            embedding_model=settings.retrieval.embedding_model,
+            collection_name=settings.retrieval.knowledge_collection,
+            relevance_threshold=settings.retrieval.relevance_threshold,
+        )
+    memory = existing_memory
+    if memory is None:
+        memory = MemoryStore(
+            db_path=settings.retrieval.db_path,
+            embedding_model=settings.retrieval.embedding_model,
+            relevance_threshold=0.35,
+            shared_embedder=retrieval.embedder,
+            shared_client=retrieval.client,
+        )
+    return retrieval, memory
+
+
+async def _ensure_rag_initialized() -> None:
+    """Non-blocking, loop-safe, race-free lazy initializer for RAG + shared MemoryStore."""
+    global _retrieval_engine, _memory_store
+    if _retrieval_engine is not None and _memory_store is not None:
+        return
+    async with _get_rag_init_lock():
+        if _retrieval_engine is not None and _memory_store is not None:
+            return
+        retrieval, memory = await asyncio.to_thread(
+            _build_rag_components,
+            _retrieval_engine,
+            _memory_store,
+        )
+        _retrieval_engine = retrieval
+        _memory_store = memory
+
+
 @app.post("/embedding")
 @app.post("/v1/embeddings")
 @app.post("/api/embeddings")
@@ -1032,13 +1124,7 @@ async def create_embedding(req: EmbeddingRequest, request: Request):
 
     if _retrieval_engine is None:
         try:
-            os.makedirs(settings.retrieval.db_path, exist_ok=True)
-            _retrieval_engine = RetrievalEngine(
-                db_path=settings.retrieval.db_path,
-                embedding_model=settings.retrieval.embedding_model,
-                collection_name=settings.retrieval.knowledge_collection,
-                relevance_threshold=settings.retrieval.relevance_threshold,
-            )
+            await _ensure_rag_initialized()
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"Embedding engine unavailable: {exc}")
 
@@ -1092,6 +1178,7 @@ async def create_embedding(req: EmbeddingRequest, request: Request):
 @app.post("/audit")
 @app.post("/v1/audit")
 async def audit(request: Request):
+    _verify_auth(request)
     body = await request.json()
     prompt = body.get("prompt") or body.get("message") or ""
     return {
