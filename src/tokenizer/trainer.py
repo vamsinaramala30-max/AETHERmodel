@@ -169,6 +169,14 @@ class ByteLevelBPETrainer:
                     pair_freqs[new_p] += freq
                     pair_to_words[new_p].add(w)
 
+        if len(vocab) != self.target_vocab_size:
+            raise RuntimeError(
+                f"Training corpus exhausted after {len(merges)} learned merges: "
+                f"built {len(vocab)} of {self.target_vocab_size} vocabulary entries. "
+                "Synthetic filler entries are not permitted; provide a larger "
+                "representative corpus."
+            )
+
         duration = time.time() - start_time
 
         # Compute deterministic SHA-256 vocab hash
@@ -181,6 +189,8 @@ class ByteLevelBPETrainer:
             "version": "3.0.0",
             "vocab_size": len(vocab),
             "merges_count": len(merges),
+            "learned_merges_count": len(merges),
+            "synthetic_filler_merges_count": 0,
             "target_vocab_size": self.target_vocab_size,
             "min_frequency": self.min_frequency,
             "special_tokens": self.special_tokens,

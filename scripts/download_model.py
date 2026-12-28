@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import os
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -87,7 +88,7 @@ def verify_file_integrity(
     return {"path": str(file_path), "size_bytes": actual_size, "sha256": actual_sha, "verified": True}
 
 
-def download_model(model_key: str, output_path: Path, skip_verify: bool = False):
+def download_model(model_key: str, output_path: Path):
     info = RECOMMENDED_MODELS.get(model_key)
     if not info:
         print(f"Unknown model: {model_key}")
@@ -105,24 +106,23 @@ def download_model(model_key: str, output_path: Path, skip_verify: bool = False)
         print(f"  Repo: {repo_id}")
         print(f"  File: {filename}")
         print(f"  Save: {output_path}\n")
-        path = hf_hub_download(
-            repo_id=repo_id,
-            filename=filename,
-            local_dir=str(output_path.parent),
-            local_dir_use_symlinks=False,
-        )
-        # Move to expected path if different
-        if Path(path) != output_path:
-            import shutil
-            shutil.move(path, output_path)
-        if not skip_verify:
+        with tempfile.TemporaryDirectory(
+            prefix=".aether-download-", dir=str(output_path.parent)
+        ) as staging_dir:
+            path = hf_hub_download(
+                repo_id=repo_id,
+                filename=filename,
+                local_dir=staging_dir,
+                local_dir_use_symlinks=False,
+            )
             verify_file_integrity(
-                output_path,
+                Path(path),
                 expected_sha256=info.get("expected_sha256"),
                 expected_size_bytes=info.get("expected_size_bytes"),
             )
-            print(f"✓ SHA-256 & byte-size verified for: {output_path}")
-        print(f"\n✓ Model saved to: {output_path}")
+            os.replace(path, output_path)
+        print(f"[OK] SHA-256 & byte-size verified for: {output_path}")
+        print(f"\n[OK] Model saved to: {output_path}")
         return
     except ImportError:
         pass
@@ -142,21 +142,31 @@ def download_model(model_key: str, output_path: Path, skip_verify: bool = False)
             total_mb = total_size / (1024 * 1024)
             print(f"\r  Progress: {pct}% ({mb:.0f}/{total_mb:.0f} MB)", end="", flush=True)
 
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{output_path.name}.", suffix=".part", dir=str(output_path.parent)
+    )
+    os.close(fd)
+    temp_path = Path(temp_name)
     try:
-        urllib.request.urlretrieve(url, str(output_path), reporthook=_progress)
-        if not skip_verify:
-            verify_file_integrity(
-                output_path,
-                expected_sha256=info.get("expected_sha256"),
-                expected_size_bytes=info.get("expected_size_bytes"),
-            )
-            print(f"\n✓ SHA-256 & byte-size verified for: {output_path}")
-        print(f"\n\n✓ Model saved to: {output_path}")
+        urllib.request.urlretrieve(url, str(temp_path), reporthook=_progress)
+        verify_file_integrity(
+            temp_path,
+            expected_sha256=info.get("expected_sha256"),
+            expected_size_bytes=info.get("expected_size_bytes"),
+        )
+        os.replace(temp_path, output_path)
+        print(f"\n[OK] SHA-256 & byte-size verified for: {output_path}")
+        print(f"\n\n[OK] Model saved to: {output_path}")
     except Exception as exc:
-        print(f"\n✗ Download failed: {exc}")
+        print(f"\n[ERROR] Download failed: {exc}")
         print("\nTry installing huggingface_hub: pip install huggingface_hub")
         print(f"Then: huggingface-cli download {repo_id} {filename} --local-dir checkpoints/")
         sys.exit(1)
+    finally:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def main():
@@ -196,7 +206,7 @@ def main():
             expected_sha256=info.get("expected_sha256"),
             expected_size_bytes=info.get("expected_size_bytes"),
         )
-        print(f"✓ Verified: size={res['size_bytes']} sha256={res['sha256']}")
+        print(f"[OK] Verified: size={res['size_bytes']} sha256={res['sha256']}")
         return
 
     if output_path.exists():
@@ -208,7 +218,7 @@ def main():
                 expected_sha256=info.get("expected_sha256"),
                 expected_size_bytes=info.get("expected_size_bytes"),
             )
-            print("✓ Existing model integrity verified.")
+            print("[OK] Existing model integrity verified.")
         return
 
     download_model(args.model, output_path)

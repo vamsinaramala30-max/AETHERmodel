@@ -46,26 +46,54 @@ class QualityGate:
     """Automated quality gate inspecting examples for structure, duplication, contradictions, and leakage."""
 
     def __init__(self, benchmark_prompts: Optional[Set[str]] = None):
-        self.benchmark_prompts = benchmark_prompts or set()
+        source_prompts = benchmark_prompts or set()
+        self.benchmark_prompts = {
+            self._normalize_prompt(prompt) for prompt in source_prompts
+        }
         self.seen_hashes: Set[str] = set()
         self.seen_prefixes: Dict[str, str] = {}
         self.rejected_records: List[Dict[str, Any]] = []
+
+    @staticmethod
+    def _normalize_prompt(prompt: str) -> str:
+        return " ".join(prompt.strip().lower().split())
 
     def load_benchmark_prompts_from_disk(self):
         """Loads Phase 18 and Phase 19 benchmark prompts to guarantee 0% contamination."""
         bench_paths = [
             os.path.join(base_dir, "data", "evaluation", "aether_phase18_benchmark.jsonl"),
             os.path.join(base_dir, "data", "evaluation", "aether_phase19_reasoning_benchmark.jsonl"),
+            os.path.join(base_dir, "benchmark", "phase3_evaluation_suite.json"),
+            os.path.join(base_dir, "eval_results", "phase18_evaluation_report.json"),
+            os.path.join(base_dir, "eval_results", "phase19_reasoning_report.json"),
+            os.path.join(base_dir, "eval_results", "phase19_human_review.json"),
         ]
         for bp in bench_paths:
             if os.path.exists(bp):
                 with open(bp, "r", encoding="utf-8") as f:
-                    for line in f:
-                        if line.strip():
-                            d = json.loads(line.strip())
-                            p = (d.get("prompt") or d.get("user") or "").strip().lower()
-                            if p:
-                                self.benchmark_prompts.add(p)
+                    if bp.endswith(".jsonl"):
+                        records = [
+                            json.loads(line)
+                            for line in f
+                            if line.strip()
+                        ]
+                    else:
+                        payload = json.load(f)
+                        records = payload if isinstance(payload, list) else [payload]
+
+                def _add_prompts(value: Any) -> None:
+                    if isinstance(value, dict):
+                        prompt = value.get("prompt") or value.get("user")
+                        if isinstance(prompt, str) and prompt.strip():
+                            self.benchmark_prompts.add(self._normalize_prompt(prompt))
+                        for nested in value.values():
+                            _add_prompts(nested)
+                    elif isinstance(value, list):
+                        for nested in value:
+                            _add_prompts(nested)
+
+                for record in records:
+                    _add_prompts(record)
 
     def check_example(self, example: Dict[str, Any]) -> Tuple[bool, str]:
         """
@@ -89,7 +117,7 @@ class QualityGate:
             return False, reason
 
         # Gate 2: Benchmark Leakage Check
-        norm_prompt = user_prompt.lower()
+        norm_prompt = self._normalize_prompt(user_prompt)
         if norm_prompt in self.benchmark_prompts:
             reason = f"BENCHMARK_LEAKAGE: Prompt exactly matches an authoritative benchmark test case: '{user_prompt}'."
             self.rejected_records.append({"example": example, "reason": reason})
@@ -713,8 +741,9 @@ class ImprovementDatasetGenerator:
         """
         target_dir = output_dir or os.path.join(base_dir, "data", "improvement")
         os.makedirs(target_dir, exist_ok=True)
-
-        random.seed(self.random_seed)
+        rng = random.Random(self.random_seed)
+        self.quality_gate = QualityGate()
+        self.quality_gate.load_benchmark_prompts_from_disk()
 
         # 1. Build raw corpus & variations
         base_corpus = build_raw_improvement_corpus()
@@ -746,7 +775,7 @@ class ImprovementDatasetGenerator:
 
         # 5. Deterministic 70 / 15 / 15 Train / Validation / Test Split
         shuffled = list(valid_records)
-        random.shuffle(shuffled)
+        rng.shuffle(shuffled)
 
         n_total = len(shuffled)
         n_train = int(n_total * 0.70)
@@ -755,6 +784,43 @@ class ImprovementDatasetGenerator:
         train_split = shuffled[:n_train]
         val_split = shuffled[n_train : n_train + n_val]
         test_split = shuffled[n_train + n_val :]
+
+        split_names = {
+            "train": train_split,
+            "val": val_split,
+            "test": test_split,
+        }
+        prompt_sets = {
+            name: {
+                self.quality_gate._normalize_prompt(record.get("user") or record.get("prompt") or "")
+                for record in records
+                if (record.get("user") or record.get("prompt") or "").strip()
+            }
+            for name, records in split_names.items()
+        }
+        train_val_overlap = prompt_sets["train"] & prompt_sets["val"]
+        train_test_overlap = prompt_sets["train"] & prompt_sets["test"]
+        val_test_overlap = prompt_sets["val"] & prompt_sets["test"]
+        is_disjoint = not (train_val_overlap or train_test_overlap or val_test_overlap)
+
+        benchmark_leakage = {
+            name: sorted(prompts & self.quality_gate.benchmark_prompts)
+            for name, prompts in prompt_sets.items()
+        }
+        benchmark_leakage_count = sum(len(prompts) for prompts in benchmark_leakage.values())
+
+        if not is_disjoint:
+            raise RuntimeError(
+                "Dataset split leakage detected: "
+                f"train/val={len(train_val_overlap)}, "
+                f"train/test={len(train_test_overlap)}, "
+                f"val/test={len(val_test_overlap)}"
+            )
+        if benchmark_leakage_count:
+            raise RuntimeError(
+                "Benchmark leakage detected in generated training splits: "
+                f"{benchmark_leakage}"
+            )
 
         # 6. Save Artifacts
         train_path = os.path.join(target_dir, "aether_improvement_train_v1.jsonl")
@@ -797,10 +863,15 @@ class ImprovementDatasetGenerator:
             "regression_count": len(regression_set),
             "rejected_examples_count": len(self.quality_gate.rejected_records),
             "duplicate_rate": 0.0,
-            "benchmark_leakage_count": 0,
+            "benchmark_leakage_count": benchmark_leakage_count,
+            "benchmark_leakage_by_split": benchmark_leakage,
+            "train_val_overlap_count": len(train_val_overlap),
+            "train_test_overlap_count": len(train_test_overlap),
+            "val_test_overlap_count": len(val_test_overlap),
             "category_distribution": cat_counts,
             "difficulty_distribution": diff_counts,
-            "is_disjoint": True,
+            "is_disjoint": is_disjoint,
+            "random_seed": self.random_seed,
             "status": "READY_FOR_NEXT_PHASE",
         }
 

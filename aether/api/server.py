@@ -7,7 +7,7 @@ Architecture:
   - ModelState machine: NOT_LOADED → LOADING → READY | ERROR.
   - /health: always responds in <100ms regardless of model state.
   - /model/status: reports real state with error details.
-  - /v1/stream: true token-level streaming via SSE (streaming bug FIXED).
+  - /v1/stream: SSE forwarding of engine-emitted chunks.
   - /v1/agent/stream: orchestrator + SSE events → tokens.
   - All errors converted to structured responses. Stack traces never reach client.
   - Rate limiting: simple in-memory token bucket per user_id.
@@ -15,6 +15,8 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import CancelledError as FutureCancelledError
+from concurrent.futures import TimeoutError as FutureTimeoutError
 import hmac
 import json
 import logging
@@ -67,16 +69,16 @@ logger = logging.getLogger("aether.server")
 
 class ModelState(str, Enum):
     STARTING      = "STARTING"
+    NOT_LOADED    = "NOT_LOADED"
+    LOADING       = "LOADING"
     READY         = "READY"
     GENERATING    = "GENERATING"
     DEGRADED      = "DEGRADED"
     FAILED        = "FAILED"
+    UNAVAILABLE   = "UNAVAILABLE"
     # Backwards-compatibility aliases
     UNINITIALIZED = "STARTING"
-    NOT_LOADED    = "STARTING"
-    LOADING       = "STARTING"
     ERROR         = "FAILED"
-    UNAVAILABLE   = "FAILED"
 
 
 class _ModelStatus:
@@ -94,18 +96,30 @@ class _ModelStatus:
         self._lock: asyncio.Lock = asyncio.Lock()
 
     def to_dict(self) -> dict:
-        has_weights = os.path.exists(settings.model.gguf_model_path)
+        checkpoint_available = os.path.exists(settings.model.gguf_model_path)
         effective_state = self.state.value
         if self.state in (ModelState.READY, ModelState.DEGRADED) and self.active_generations > 0:
             effective_state = ModelState.GENERATING.value
         elif self.state == ModelState.READY and _retrieval_engine is None:
             effective_state = ModelState.DEGRADED.value
+        configured_name = os.path.basename(settings.model.gguf_model_path)
+        loaded_name = self.model_name if self.state in (
+            ModelState.READY,
+            ModelState.DEGRADED,
+            ModelState.GENERATING,
+        ) else None
         return {
             "state": effective_state,
             "status": effective_state,
-            "model": self.model_name or os.path.basename(settings.model.gguf_model_path),
+            "configured_model": settings.model.model_name,
+            "configured_checkpoint": configured_name,
+            "checkpoint_path": settings.model.gguf_model_path,
+            "model": loaded_name,
+            "loaded_model": loaded_name,
+            "loaded": loaded_name is not None,
             "error": self.error,
-            "has_trained_weights": has_weights,
+            "checkpoint_available": checkpoint_available,
+            "has_trained_weights": checkpoint_available,
             "active_generations": self.active_generations,
             "retrieval_ok": _retrieval_engine is not None,
             "load_duration_s": (
@@ -132,9 +146,8 @@ def _verify_auth(request: Request) -> None:
     constant-time comparison to prevent timing side channels.
     """
     expected_key = os.environ.get("AETHER_MODEL_API_KEY", _MODEL_API_KEY).strip()
-    env_name = os.environ.get("AETHER_ENV", "production").strip().lower()
     if not expected_key:
-        if env_name == "production":
+        if _is_production_environment():
             raise HTTPException(
                 status_code=503,
                 detail={
@@ -176,11 +189,19 @@ app = FastAPI(
     version="4.0.0",
 )
 
+def _is_production_environment() -> bool:
+    return os.environ.get("AETHER_ENV", "production").strip().lower() in {"production", "prod"}
+
+
 _RAW_CORS = os.environ.get("AETHER_CORS_ORIGINS", "").strip()
+_CONFIGURED_ORIGINS = [o.strip() for o in _RAW_CORS.split(",") if o.strip()]
+if _is_production_environment() and "*" in _CONFIGURED_ORIGINS:
+    raise RuntimeError("Wildcard AETHER_CORS_ORIGINS is forbidden in production.")
+
 _ALLOWED_ORIGINS = (
-    [o.strip() for o in _RAW_CORS.split(",") if o.strip()]
-    if _RAW_CORS
-    else ([] if os.environ.get("AETHER_ENV", "production").strip().lower() == "production" else ["*"])
+    _CONFIGURED_ORIGINS
+    if _CONFIGURED_ORIGINS
+    else ([] if _is_production_environment() else ["*"])
 )
 
 app.add_middleware(
@@ -349,7 +370,7 @@ async def _ensure_model_loaded() -> None:
     """
     global _llama_engine, _orchestrator
 
-    if _model_status.state == ModelState.READY:
+    if _model_status.state in (ModelState.READY, ModelState.DEGRADED, ModelState.GENERATING):
         return
     if _model_status.state in (ModelState.ERROR, ModelState.FAILED, ModelState.UNAVAILABLE):
         raise HTTPException(
@@ -362,7 +383,7 @@ async def _ensure_model_loaded() -> None:
 
     async with _model_status._lock:
         # Re-check after acquiring lock (another request may have loaded it)
-        if _model_status.state == ModelState.READY:
+        if _model_status.state in (ModelState.READY, ModelState.DEGRADED, ModelState.GENERATING):
             return
         if _model_status.state in (ModelState.ERROR, ModelState.FAILED, ModelState.UNAVAILABLE):
             raise HTTPException(
@@ -412,7 +433,11 @@ async def _ensure_model_loaded() -> None:
             logger.info(f"Model loaded in {load_s}s: {_model_status.model_name} [{_model_status.state.value}]")
 
         except FileNotFoundError as fnf_err:
-            _model_status.state = ModelState.FAILED
+            _model_status.state = (
+                ModelState.UNAVAILABLE
+                if _model_status.state == ModelState.UNAVAILABLE
+                else ModelState.FAILED
+            )
             _model_status.error = str(fnf_err)
             logger.warning(f"GGUF model unavailable: {fnf_err}")
             raise HTTPException(
@@ -524,7 +549,7 @@ async def health():
     uptime_s = round(time.time() - _startup_time, 1)
     retrieval_ok = _retrieval_engine is not None
     info = _model_status.to_dict()
-    is_failed = _model_status.state == ModelState.FAILED
+    is_failed = _model_status.state in (ModelState.FAILED, ModelState.UNAVAILABLE)
 
     if is_failed:
         return JSONResponse(
@@ -534,7 +559,11 @@ async def health():
                 "status": info["status"],
                 "state": info["state"],
                 "error": _model_status.error,
-                "has_trained_weights": False,
+                "model": info["loaded_model"],
+                "configured_model": info["configured_model"],
+                "configured_checkpoint": info["configured_checkpoint"],
+                "has_trained_weights": info["checkpoint_available"],
+                "loaded": info["loaded"],
                 "uptime_s": uptime_s,
                 "retrieval_ok": retrieval_ok,
                 "timestamp_ms": int(time.time() * 1000),
@@ -545,7 +574,10 @@ async def health():
         "ok": True,
         "status": info["status"],
         "state": info["state"],
-        "model": info["model"],
+        "model": info["loaded_model"],
+        "configured_model": info["configured_model"],
+        "configured_checkpoint": info["configured_checkpoint"],
+        "loaded": info["loaded"],
         "has_trained_weights": info["has_trained_weights"],
         "retrieval_ok": retrieval_ok,
         "uptime_s": uptime_s,
@@ -598,8 +630,8 @@ async def model_status():
 @app.get("/v1/models")
 async def list_models():
     info = _model_status.to_dict()
-    info["id"] = _model_status.model_name or os.path.basename(settings.model.gguf_model_path)
-    info["loaded"] = _model_status.state == ModelState.READY
+    info["id"] = info["loaded_model"] or info["configured_checkpoint"]
+    info["loaded"] = info["loaded_model"] is not None
     info["backend"] = "llama.cpp"
     info["architecture"] = "qwen2"
     info["quantization"] = "Q4_K_M"
@@ -742,20 +774,24 @@ async def generate(req: GenerateRequest, request: Request):
 
 
 # ---------------------------------------------------------------------------
-# Stream (true SSE token streaming with client disconnect support)
+# Stream (SSE forwarding with client disconnect support)
 # ---------------------------------------------------------------------------
+
+_STREAM_QUEUE_CAPACITY = 1
+_STREAM_DISCONNECT_POLL_INTERVAL_S = 0.1
+_STREAM_IDLE_TIMEOUT_S = 120.0
+_STREAM_PRODUCER_FINISHED = object()
+
 
 @app.post("/v1/stream")
 @app.post("/generate/stream")
 async def stream_generate(req: GenerateRequest, request: Request):
     """
-    SSE streaming endpoint. TRUE token-by-token streaming.
-    Yields JSON data chunks with 'delta' and 'done' fields, terminating with [DONE].
+    Forward engine-emitted chunks as SSE JSON, terminating with [DONE].
     """
     _verify_auth(request)
     rid = str(uuid.uuid4())[:12]
     _check_rate_limit(req.user_id)
-    await _ensure_model_loaded()
 
     prompt = req.effective_prompt()
     if not prompt:
@@ -784,7 +820,10 @@ async def stream_generate(req: GenerateRequest, request: Request):
             if memories:
                 memory_context = _memory_store.format_memory_context(memories)
         except Exception:
-            pass
+            logger.warning(
+                f"[{rid}] Stream memory recall failed; continuing without memory context.",
+                exc_info=True,
+            )
 
     retrieved_chunks: list[str] = []
     evidence_used = False
@@ -792,7 +831,10 @@ async def stream_generate(req: GenerateRequest, request: Request):
         try:
             retrieved_chunks, evidence_used = _retrieval_engine.retrieve(prompt)
         except Exception:
-            pass
+            logger.warning(
+                f"[{rid}] Stream retrieval failed; continuing without retrieved context.",
+                exc_info=True,
+            )
 
     augmented = RetrievalEngine.build_augmented_prompt(prompt, retrieved_chunks) if retrieved_chunks else prompt
     if memory_context:
@@ -803,8 +845,55 @@ async def stream_generate(req: GenerateRequest, request: Request):
     _model_status.active_generations += 1
 
     async def event_generator() -> AsyncGenerator[str, None]:
+        # Flush headers and send an initial SSE heartbeat before cold/lazy model loading.
+        # This prevents Render's proxy or an upstream client from waiting for native
+        # model initialization before it learns that the request is streaming.
+        yield ": loading\n\n"
+        try:
+            await _ensure_model_loaded()
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+            err_payload = {
+                "error": detail.get("message") or "Model unavailable.",
+                "code": detail.get("code"),
+                "done": True,
+            }
+            yield f"data: {json.dumps(err_payload)}\n\n"
+            yield "data: [DONE]\n\n"
+            _model_status.active_generations = max(0, _model_status.active_generations - 1)
+            _concurrency_sem.release()
+            return
+        except Exception as exc:
+            logger.error(f"[{rid}] Model load failed during stream", exc_info=True)
+            yield f'data: {json.dumps({"error": "Model unavailable.", "done": True})}\n\n'
+            yield "data: [DONE]\n\n"
+            _model_status.active_generations = max(0, _model_status.active_generations - 1)
+            _concurrency_sem.release()
+            return
+
         loop = asyncio.get_event_loop()
-        queue: asyncio.Queue = asyncio.Queue()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=_STREAM_QUEUE_CAPACITY)
+
+        def _enqueue_from_worker(item: Any) -> bool:
+            if abort_event.is_set() or loop.is_closed():
+                return False
+
+            put_coro = queue.put(item)
+            try:
+                pending_put = asyncio.run_coroutine_threadsafe(put_coro, loop)
+            except RuntimeError:
+                put_coro.close()
+                return False
+            while not abort_event.is_set():
+                try:
+                    pending_put.result(timeout=_STREAM_DISCONNECT_POLL_INTERVAL_S)
+                    return True
+                except FutureTimeoutError:
+                    continue
+                except (FutureCancelledError, RuntimeError):
+                    return False
+            pending_put.cancel()
+            return False
 
         def _run_stream():
             try:
@@ -818,27 +907,44 @@ async def stream_generate(req: GenerateRequest, request: Request):
                     request_id=rid,
                     abort_event=abort_event,
                 ):
-                    loop.call_soon_threadsafe(queue.put_nowait, chunk)
+                    if not _enqueue_from_worker(chunk):
+                        break
             except Exception as exc:
-                loop.call_soon_threadsafe(
-                    queue.put_nowait,
-                    {"error": str(exc), "done": True, "delta": ""}
-                )
-
-        loop.run_in_executor(None, _run_stream)
+                _enqueue_from_worker({"error": str(exc), "done": True, "delta": ""})
+            finally:
+                _enqueue_from_worker(_STREAM_PRODUCER_FINISHED)
 
         try:
+            loop.run_in_executor(None, _run_stream)
+            idle_deadline = loop.time() + _STREAM_IDLE_TIMEOUT_S
             while True:
                 if await request.is_disconnected():
                     logger.info(f"[{rid}] Client disconnected during stream")
                     abort_event.set()
                     return
 
+                wait_s = min(
+                    _STREAM_DISCONNECT_POLL_INTERVAL_S,
+                    max(0.0, idle_deadline - loop.time()),
+                )
                 try:
-                    chunk = await asyncio.wait_for(queue.get(), timeout=120.0)
+                    chunk = await asyncio.wait_for(queue.get(), timeout=wait_s)
                 except asyncio.TimeoutError:
-                    abort_event.set()
-                    err_payload = {"error": "Response timed out.", "done": True}
+                    if loop.time() >= idle_deadline:
+                        abort_event.set()
+                        err_payload = {"error": "Response timed out.", "done": True}
+                        yield f"data: {json.dumps(err_payload)}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+                    continue
+
+                idle_deadline = loop.time() + _STREAM_IDLE_TIMEOUT_S
+
+                if chunk is _STREAM_PRODUCER_FINISHED:
+                    err_payload = {
+                        "error": "Generation stream ended without a completion event.",
+                        "done": True,
+                    }
                     yield f"data: {json.dumps(err_payload)}\n\n"
                     yield "data: [DONE]\n\n"
                     return
@@ -866,7 +972,7 @@ async def stream_generate(req: GenerateRequest, request: Request):
                         "done": True,
                         "final": True,
                         "tokens_generated": chunk.get("tokens_generated", 0),
-                        "finish_reason": "stop",
+                        "finish_reason": chunk.get("finish_reason") or "stop",
                     }
                     yield f"data: {json.dumps(done_payload)}\n\n"
                     yield "data: [DONE]\n\n"
@@ -881,7 +987,7 @@ async def stream_generate(req: GenerateRequest, request: Request):
         event_generator(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
@@ -953,7 +1059,15 @@ async def agent_stream(req: AgentRequest, request: Request):
             logger.error(f"[{rid}] agent_stream unhandled: {exc}", exc_info=True)
             yield sse_error("An unexpected error occurred.")
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/v1/agent")

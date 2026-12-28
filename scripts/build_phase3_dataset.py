@@ -442,6 +442,28 @@ if os.path.exists(CLEANED_SRC):
                         "quality_score": 0.95,
                     })
 
+IMPROVEMENT_TRAIN_SRC = os.path.join(
+    ROOT_DIR, "data", "improvement", "aether_improvement_train_v1.jsonl"
+)
+if os.path.exists(IMPROVEMENT_TRAIN_SRC):
+    with open(IMPROVEMENT_TRAIN_SRC, "r", encoding="utf-8") as f:
+        for idx, line in enumerate(f):
+            if line.strip():
+                item = json.loads(line)
+                user_text = (item.get("user") or item.get("prompt") or "").strip()
+                assistant_text = (item.get("assistant") or item.get("preferred_response") or "").strip()
+                if user_text and assistant_text:
+                    EXAMPLES.append({
+                        "category": item.get("category", "improvement_training"),
+                        "user": user_text,
+                        "assistant": assistant_text,
+                        "source_type": "synthetic",
+                        "quality_score": 0.90,
+                        "source": "AETHER_PHASE20_IMPROVEMENT_TRAIN",
+                        "license": "AETHER_INTERNAL_GENERATED",
+                        "reviewed": True,
+                    })
+
 
 def build_and_isolate_dataset():
     """Validates, deduplicates, assigns metadata, and creates isolated splits."""
@@ -468,12 +490,12 @@ def build_and_isolate_dataset():
 
         record = {
             "id": f"aether_p3_{len(unique_records)+1:04d}",
-            "source": "aether_curated_phase3",
+            "source": item.get("source", "aether_curated_phase3"),
             "source_type": item.get("source_type", "project"),
-            "license": "Apache-2.0",
+            "license": item.get("license", "AETHER_REPOSITORY_AUTHORED"),
             "category": item["category"],
             "quality_score": item.get("quality_score", 1.0),
-            "reviewed": True,
+            "reviewed": item.get("reviewed", True),
             "system": CANONICAL_SYSTEM_PROMPT,
             "user": user_text,
             "assistant": asst_text,
@@ -482,11 +504,17 @@ def build_and_isolate_dataset():
 
     # Load Phase 2 benchmark prompts to verify zero leakage
     p2_path = os.path.join(ROOT_DIR, "benchmark", "phase2_benchmark_prompts.json")
+    p3_path = os.path.join(ROOT_DIR, "benchmark", "phase3_evaluation_suite.json")
     benchmark_prompts = set()
     if os.path.exists(p2_path):
         with open(p2_path, "r", encoding="utf-8") as f:
             for p in json.load(f):
-                benchmark_prompts.add(p["prompt"].strip().lower())
+                benchmark_prompts.add(" ".join(p["prompt"].strip().lower().split()))
+    if os.path.exists(p3_path):
+        with open(p3_path, "r", encoding="utf-8") as f:
+            for p in json.load(f):
+                if isinstance(p, dict) and p.get("prompt"):
+                    benchmark_prompts.add(" ".join(p["prompt"].strip().lower().split()))
 
     # Shuffle deterministically
     random.shuffle(unique_records)
@@ -510,9 +538,9 @@ def build_and_isolate_dataset():
         r["split"] = "test"
 
     # 3. Isolation & Contamination Checks
-    train_prompts = {r["user"].strip().lower() for r in train_records}
-    val_prompts = {r["user"].strip().lower() for r in val_records}
-    test_prompts = {r["user"].strip().lower() for r in test_records}
+    train_prompts = {" ".join(r["user"].strip().lower().split()) for r in train_records}
+    val_prompts = {" ".join(r["user"].strip().lower().split()) for r in val_records}
+    test_prompts = {" ".join(r["user"].strip().lower().split()) for r in test_records}
 
     train_val_overlap = train_prompts & val_prompts
     train_test_overlap = train_prompts & test_prompts
@@ -561,6 +589,36 @@ def build_and_isolate_dataset():
                 h.update(chunk)
         return h.hexdigest()
 
+    master_stats = get_stats(unique_records)
+    train_stats = get_stats(train_records)
+    val_stats = get_stats(val_records)
+    test_stats = get_stats(test_records)
+
+    adequacy = {
+        "minimum_master_records": 90,
+        "minimum_categories": 20,
+        "minimum_master_tokens": 5000,
+        "minimum_train_records": 60,
+        "minimum_validation_records": 10,
+        "minimum_test_records": 10,
+        "master_records": n_total,
+        "category_count": len(master_stats["category_distribution"]),
+        "master_approx_tokens": master_stats["approx_tokens"],
+        "train_records": len(train_records),
+        "validation_records": len(val_records),
+        "test_records": len(test_records),
+    }
+    adequacy["passed"] = (
+        adequacy["master_records"] >= adequacy["minimum_master_records"]
+        and adequacy["category_count"] >= adequacy["minimum_categories"]
+        and adequacy["master_approx_tokens"] >= adequacy["minimum_master_tokens"]
+        and adequacy["train_records"] >= adequacy["minimum_train_records"]
+        and adequacy["validation_records"] >= adequacy["minimum_validation_records"]
+        and adequacy["test_records"] >= adequacy["minimum_test_records"]
+    )
+    if not adequacy["passed"]:
+        raise RuntimeError(f"Corpus adequacy gate failed: {adequacy}")
+
     manifest = {
         "dataset_name": "AETHER_PHASE3_INSTRUCTION_DATASET",
         "version": "3.0.0",
@@ -568,7 +626,9 @@ def build_and_isolate_dataset():
         "is_disjoint": True,
         "exact_train_val_overlap": 0,
         "exact_train_test_overlap": 0,
+        "phase3_benchmark_leakage": 0,
         "phase2_benchmark_leakage": 0,
+        "corpus_adequacy": adequacy,
         "splits": {
             "train": {
                 **get_stats(train_records),

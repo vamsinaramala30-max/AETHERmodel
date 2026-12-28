@@ -14,8 +14,8 @@ for p in [root_dir, src_dir]:
 
 PORT = int(
     os.environ.get("AETHER_MODEL_PORT")
-    or os.environ.get("AETHER_PORT")
     or os.environ.get("PORT")
+    or os.environ.get("AETHER_PORT")
     or "5002"
 )
 HOST = os.environ.get("AETHER_MODEL_HOST", os.environ.get("AETHER_HOST", "0.0.0.0"))

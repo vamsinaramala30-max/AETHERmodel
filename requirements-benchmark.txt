@@ -1,0 +1,4 @@
+# CPU benchmark tooling uses the production serving stack
+-r requirements.txt
+
+psutil>=5.9.0

@@ -17,6 +17,7 @@ Tests:
 import json
 import os
 import sys
+import tempfile
 import unittest
 from typing import Any, Dict
 
@@ -225,8 +226,45 @@ class TestPhase20FailureAnalysisAndImprovement(unittest.TestCase):
             manifest = json.load(f)
         self.assertEqual(manifest["dataset_version"], DATASET_VERSION)
         self.assertTrue(manifest["is_disjoint"])
+        self.assertEqual(manifest["train_val_overlap_count"], 0)
+        self.assertEqual(manifest["train_test_overlap_count"], 0)
+        self.assertEqual(manifest["val_test_overlap_count"], 0)
+        self.assertEqual(manifest["benchmark_leakage_count"], 0)
+        self.assertEqual(manifest["benchmark_leakage_by_split"], {"train": [], "val": [], "test": []})
         self.assertEqual(manifest["status"], "READY_FOR_NEXT_PHASE")
         self.assertGreater(manifest["total_examples_generated"], 0)
+
+        quality_gate = QualityGate()
+        quality_gate.load_benchmark_prompts_from_disk()
+        split_prompts = {}
+        for split_name in ("train", "val", "test"):
+            split_path = res["artifacts"][f"{split_name}_split"]
+            prompts = set()
+            with open(split_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    record = json.loads(line)
+                    prompt = record.get("user") or record.get("prompt") or ""
+                    if prompt.strip():
+                        prompts.add(quality_gate._normalize_prompt(prompt))
+            split_prompts[split_name] = prompts
+
+        self.assertFalse(split_prompts["train"] & split_prompts["val"])
+        self.assertFalse(split_prompts["train"] & split_prompts["test"])
+        self.assertFalse(split_prompts["val"] & split_prompts["test"])
+        for prompts in split_prompts.values():
+            self.assertFalse(prompts & quality_gate.benchmark_prompts)
+
+    def test_08_improvement_splits_are_deterministic(self):
+        with tempfile.TemporaryDirectory() as first_dir, tempfile.TemporaryDirectory() as second_dir:
+            first = ImprovementDatasetGenerator(random_seed=42).generate_all_datasets(first_dir)
+            second = ImprovementDatasetGenerator(random_seed=42).generate_all_datasets(second_dir)
+
+            for split_name in ("train", "val", "test"):
+                with open(first["paths"][split_name], "r", encoding="utf-8") as first_file:
+                    first_payload = first_file.read()
+                with open(second["paths"][split_name], "r", encoding="utf-8") as second_file:
+                    second_payload = second_file.read()
+                self.assertEqual(first_payload, second_payload)
 
 
 if __name__ == "__main__":

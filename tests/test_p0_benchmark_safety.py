@@ -9,6 +9,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -39,6 +40,106 @@ class TestP0BenchmarkSafety(unittest.TestCase):
                 download_model.verify_file_integrity(p, expected_sha, len(payload) + 1)
             with self.assertRaises(FileNotFoundError):
                 download_model.verify_file_integrity(Path(tmp) / "missing.gguf", expected_sha, 1)
+
+    def test_m01_download_failures_preserve_target_and_remove_partial_file(self) -> None:
+        expected = b"complete model bytes"
+        model_info = {
+            "repo_id": "test/model",
+            "filename": "model.gguf",
+            "description": "test",
+            "size_gb": 0.1,
+            "expected_sha256": hashlib.sha256(expected).hexdigest(),
+            "expected_size_bytes": len(expected),
+        }
+
+        for interrupted in (True, False):
+            with self.subTest(interrupted=interrupted), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "model.gguf"
+                target.write_bytes(b"previous valid checkpoint")
+
+                def transfer(_url, filename, reporthook=None):
+                    Path(filename).write_bytes(
+                        b"partial" if interrupted else b"x" * len(expected)
+                    )
+                    if interrupted:
+                        raise OSError("connection interrupted")
+                    return filename, None
+
+                with patch.dict(download_model.RECOMMENDED_MODELS, {"test": model_info}):
+                    with patch.dict(sys.modules, {"huggingface_hub": None}):
+                        with patch.object(download_model.urllib.request, "urlretrieve", side_effect=transfer):
+                            with self.assertRaises(SystemExit):
+                                download_model.download_model("test", target)
+
+                self.assertEqual(target.read_bytes(), b"previous valid checkpoint")
+                self.assertEqual(list(Path(tmp).glob("*.part")), [])
+                self.assertEqual(list(Path(tmp).glob(".*.part")), [])
+
+    def test_m01_hub_download_hash_mismatch_is_not_published(self) -> None:
+        model_info = {
+            "repo_id": "test/model",
+            "filename": "model.gguf",
+            "description": "test",
+            "size_gb": 0.1,
+            "expected_sha256": hashlib.sha256(b"expected model").hexdigest(),
+            "expected_size_bytes": len(b"expected model"),
+        }
+        hub = types.ModuleType("huggingface_hub")
+
+        def fake_hf_hub_download(repo_id, filename, local_dir, local_dir_use_symlinks):
+            downloaded = Path(local_dir) / filename
+            downloaded.write_bytes(b"x" * len(b"expected model"))
+            return str(downloaded)
+
+        hub.hf_hub_download = fake_hf_hub_download
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "model.gguf"
+            target.write_bytes(b"previous valid checkpoint")
+            with patch.dict(download_model.RECOMMENDED_MODELS, {"test": model_info}):
+                with patch.dict(sys.modules, {"huggingface_hub": hub}):
+                    with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                        download_model.download_model("test", target)
+
+            self.assertEqual(target.read_bytes(), b"previous valid checkpoint")
+            self.assertEqual(list(Path(tmp).glob(".aether-download-*")), [])
+
+    def test_m01_hub_interruption_cleans_staging_and_preserves_target(self) -> None:
+        model_info = {
+            "repo_id": "test/model",
+            "filename": "model.gguf",
+            "description": "test",
+            "size_gb": 0.1,
+            "expected_sha256": hashlib.sha256(b"expected model").hexdigest(),
+            "expected_size_bytes": len(b"expected model"),
+        }
+        hub = types.ModuleType("huggingface_hub")
+
+        def interrupted_hf_hub_download(repo_id, filename, local_dir, local_dir_use_symlinks):
+            (Path(local_dir) / filename).write_bytes(b"partial")
+            raise OSError("connection interrupted")
+
+        hub.hf_hub_download = interrupted_hf_hub_download
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "model.gguf"
+            target.write_bytes(b"previous valid checkpoint")
+            with patch.dict(download_model.RECOMMENDED_MODELS, {"test": model_info}):
+                with patch.dict(sys.modules, {"huggingface_hub": hub}):
+                    with self.assertRaisesRegex(OSError, "connection interrupted"):
+                        download_model.download_model("test", target)
+
+            self.assertEqual(target.read_bytes(), b"previous valid checkpoint")
+            self.assertEqual(list(Path(tmp).glob(".aether-download-*")), [])
+
+    def test_m01_runtime_and_default_downloader_select_same_checkpoint(self) -> None:
+        from aether.config import settings
+
+        configured_download_path = Path(
+            os.environ.get("AETHER_GGUF_PATH", str(download_model._DEFAULT_OUTPUT))
+        )
+        self.assertEqual(
+            Path(settings.model.gguf_model_path).resolve(),
+            configured_download_path.resolve(),
+        )
 
     def test_m02_check_torch_cpu_only_rejects_cuda_and_accepts_cpu(self) -> None:
         orig = sys.modules.get("torch")

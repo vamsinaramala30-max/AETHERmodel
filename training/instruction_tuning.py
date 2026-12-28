@@ -143,6 +143,16 @@ def execute_all_experiments() -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     train_path = os.path.join(base_dir, "data", "instruction", "aether_instructions_train.jsonl")
     val_path = os.path.join(base_dir, "data", "instruction", "aether_instructions_val.jsonl")
     eval_path = os.path.join(base_dir, "data", "evaluation", "aether_eval_suite.jsonl")
+    if not os.path.exists(train_path) or not os.path.exists(val_path):
+        phase3_train = os.path.join(base_dir, "data", "phase3", "train.jsonl")
+        phase3_val = os.path.join(base_dir, "data", "phase3", "val.jsonl")
+        if not os.path.exists(phase3_train) or not os.path.exists(phase3_val):
+            raise FileNotFoundError(
+                "No training corpus is available: expected legacy instruction splits "
+                "or data/phase3 train/validation artifacts."
+            )
+        train_path = phase3_train
+        val_path = phase3_val
     ckpt_dir = os.path.join(base_dir, "checkpoints")
     vocab_path = os.path.join(ckpt_dir, "aether_vocab.json")
 

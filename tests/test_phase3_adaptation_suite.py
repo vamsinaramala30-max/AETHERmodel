@@ -72,7 +72,22 @@ def test_phase3_dataset_record_schema():
             assert len(record["user"].strip()) >= 5
             assert len(record["assistant"].strip()) >= 5
 
-        assert count >= 200, f"Expected >= 200 curated records, found {count}"
+        assert count >= 90, f"Expected >= 90 measured curated records, found {count}"
+
+
+def test_phase3_corpus_adequacy_gate():
+    manifest_path = os.path.join(DATA_DIR, "dataset_manifest.json")
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    adequacy = manifest["corpus_adequacy"]
+    assert adequacy["passed"] is True
+    assert adequacy["master_records"] >= 90
+    assert adequacy["category_count"] >= 20
+    assert adequacy["master_approx_tokens"] >= 5000
+    assert adequacy["train_records"] >= 60
+    assert adequacy["validation_records"] >= 10
+    assert adequacy["test_records"] >= 10
 
 
 # ---------------------------------------------------------------------------

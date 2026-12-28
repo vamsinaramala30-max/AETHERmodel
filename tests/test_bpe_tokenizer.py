@@ -60,7 +60,7 @@ class TestProductionBPETokenizer(unittest.TestCase):
                 "Hello! What's happening?",
                 "café résumé naïve 世界 🚀",
             ]
-            trainer = ByteLevelBPETrainer(target_vocab_size=1024, min_frequency=1)
+            trainer = ByteLevelBPETrainer(target_vocab_size=265, min_frequency=1)
             engine, _ = trainer.train_from_texts(sample_texts)
             cls.tokenizer = AetherTokenizer(bpe_engine=engine, frozen=True)
 
@@ -298,6 +298,10 @@ class TestProductionBPETokenizer(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             trainer.train_from_texts(["", "   ", "\n\t"])
+
+        insufficient = ByteLevelBPETrainer(target_vocab_size=1024, min_frequency=1)
+        with self.assertRaisesRegex(RuntimeError, "Synthetic filler entries are not permitted"):
+            insufficient.train_from_texts(["tiny corpus", "a b c", "hello"])
 
     def test_19_multilingual_indic_scripts(self):
         """Verifies round-trip fidelity for Hindi and Telugu Indic scripts."""

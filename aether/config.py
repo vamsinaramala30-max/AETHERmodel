@@ -59,6 +59,12 @@ class ModelConfig:
     min_temperature: float = 0.0
     max_temperature: float = 2.0
 
+    def __post_init__(self) -> None:
+        if self.context_length < 256:
+            raise ValueError("AETHER_CTX_LEN must be at least 256")
+        if self.n_batch < 1:
+            raise ValueError("AETHER_N_BATCH must be at least 1")
+
 
 # ---------------------------------------------------------------------------
 # Retrieval / RAG
@@ -113,7 +119,12 @@ class AgentConfig:
 @dataclass(frozen=True)
 class ServerConfig:
     host: str = os.environ.get("AETHER_HOST", "0.0.0.0")
-    port: int = int(os.environ.get("AETHER_PORT", "5002"))
+    port: int = int(
+        os.environ.get("AETHER_MODEL_PORT")
+        or os.environ.get("PORT")
+        or os.environ.get("AETHER_PORT")
+        or "5002"
+    )
     legacy_port: int = int(os.environ.get("AETHER_LEGACY_PORT", "5003"))
     log_level: str = os.environ.get("AETHER_LOG_LEVEL", "INFO")
     # Requests per minute per user_id before rate-limiting kicks in

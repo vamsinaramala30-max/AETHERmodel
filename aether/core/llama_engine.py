@@ -90,6 +90,10 @@ class LlamaCppEngine:
         """
         Load a GGUF model. Raises RuntimeError or FileNotFoundError on failure.
         """
+        if n_ctx < 256:
+            raise ValueError(f"n_ctx must be at least 256, got {n_ctx}")
+        if n_batch < 1:
+            raise ValueError(f"n_batch must be at least 1, got {n_batch}")
         self.state: EngineState = EngineState.UNINITIALIZED
         self.error: Optional[str] = None
         self.load_started_at: Optional[float] = None
@@ -189,6 +193,17 @@ class LlamaCppEngine:
                 chat_messages.append({"role": "system", "content": system_prompt})
             chat_messages.append({"role": "user", "content": prompt})
 
+        context_error = self._context_capacity_error(chat_messages, max_tokens)
+        if context_error:
+            return GenerationResult(
+                text="",
+                tokens_used=0,
+                success=False,
+                error=context_error,
+                request_id=rid,
+                finish_reason="length",
+            )
+
         try:
             do_sample = temperature > 0.0
             t0 = time.perf_counter()
@@ -254,7 +269,8 @@ class LlamaCppEngine:
         abort_event: Optional[threading.Event] = None,
     ) -> Generator[Dict[str, Any], None, None]:
         """
-        True token-by-token streaming using llama.cpp's native stream mode.
+        Request llama.cpp stream mode and yield each available content chunk.
+        Actual token cadence depends on the native runtime.
         Yields:
             {"delta": str, "done": bool, "tokens_generated": int}
         Final chunk:
@@ -281,8 +297,21 @@ class LlamaCppEngine:
                 chat_messages.append({"role": "system", "content": system_prompt})
             chat_messages.append({"role": "user", "content": prompt})
 
+        context_error = self._context_capacity_error(chat_messages, max_tokens)
+        if context_error:
+            yield {
+                "delta": "",
+                "done": True,
+                "tokens_generated": 0,
+                "finish_reason": "length",
+                "error": context_error,
+            }
+            return
+
         try:
             do_sample = temperature > 0.0
+            tokens_count = 0
+            finish_reason = "stop"
             with self._lock:
                 stream = self._llm.create_chat_completion(
                     messages=chat_messages,
@@ -294,29 +323,70 @@ class LlamaCppEngine:
                     stop=stop or [],
                     stream=True,
                 )
-                tokens_count = 0
-                for chunk in stream:
+                stream_iterator = iter(stream)
+                while True:
                     if abort_event is not None and abort_event.is_set():
                         logger.info(f"[{rid}] Stream generation cancelled early by client")
                         break
-                    delta = (
-                        (chunk.get("choices") or [{}])[0]
-                        .get("delta", {})
-                        .get("content", "")
-                    )
-                    if delta:
+                    try:
+                        chunk = next(stream_iterator)
+                    except StopIteration:
+                        break
+                    if abort_event is not None and abort_event.is_set():
+                        logger.info(f"[{rid}] Stream generation cancelled early by client")
+                        break
+
+                    choice = (chunk.get("choices") or [{}])[0]
+                    chunk_finish_reason = choice.get("finish_reason")
+                    if chunk_finish_reason:
+                        finish_reason = chunk_finish_reason
+                    delta_data = choice.get("delta") or {}
+                    if "content" in delta_data:
                         tokens_count += 1
+                    delta = delta_data.get("content", "")
+                    if delta:
                         yield {"delta": delta, "done": False, "tokens_generated": tokens_count}
 
-            yield {"delta": "", "done": True, "tokens_generated": tokens_count, "finish_reason": "stop"}
+            yield {
+                "delta": "",
+                "done": True,
+                "tokens_generated": tokens_count,
+                "finish_reason": finish_reason,
+            }
 
         except Exception as exc:
             logger.error(f"[{rid}] Streaming failed: {exc}", exc_info=True)
-            yield {"delta": "", "done": True, "tokens_generated": 0, "error": str(exc)}
+            yield {
+                "delta": "",
+                "done": True,
+                "tokens_generated": tokens_count,
+                "error": str(exc),
+            }
 
     # ------------------------------------------------------------------
     # Native Tokenization (Qwen2 BPE)
     # ------------------------------------------------------------------
+
+    def _context_capacity_error(
+        self,
+        chat_messages: List[Dict[str, str]],
+        max_tokens: int,
+    ) -> Optional[str]:
+        if max_tokens < 1:
+            return "max_tokens must be at least 1"
+
+        prompt_tokens = 0
+        for message in chat_messages:
+            content = str(message.get("content") or "")
+            prompt_tokens += len(self.tokenize(content))
+
+        prompt_tokens += 32 + 4 * len(chat_messages)
+        if prompt_tokens + max_tokens > self._n_ctx:
+            return (
+                f"Prompt requires approximately {prompt_tokens} tokens plus "
+                f"{max_tokens} requested output tokens, exceeding n_ctx={self._n_ctx}"
+            )
+        return None
 
     def tokenize(self, text: str, add_bos: bool = False, special: bool = True) -> List[int]:
         """Return native token IDs for text via llama.cpp."""

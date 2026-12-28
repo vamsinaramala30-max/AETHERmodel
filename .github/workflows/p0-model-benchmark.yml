@@ -51,27 +51,15 @@ jobs:
           echo "=== DISK ==="
           df -h .
 
-      - name: Install build deps, CPU-only PyTorch and model runtime
+      - name: Install CPU-only PyTorch and benchmark dependencies
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake
           python -m pip install --upgrade pip
-          # M-02: Install CPU-only PyTorch from official CPU index first.
           pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
-          # Keep CPU PyTorch index active via --extra-index-url to avoid CUDA wheel replacement.
+          python -c "import torch; assert torch.version.cuda is None and torch.__version__.endswith('+cpu'), f'Expected CPU PyTorch, got {torch.__version__} (CUDA={torch.version.cuda})'; open('/tmp/torch-cpu-constraints.txt', 'w').write('torch==' + torch.__version__ + '\n')"
           pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu \
-            "numpy>=1.20.0" \
-            "llama-cpp-python>=0.3.35" \
-            "fastapi>=0.115.0" \
-            "uvicorn>=0.30.0" \
-            "pydantic>=2.0.0" \
-            "psutil>=5.9.0" \
-            "sentence-transformers>=2.2.0" \
-            "chromadb" \
-            "huggingface-hub>=0.20.0"
+            --constraint /tmp/torch-cpu-constraints.txt -r requirements-benchmark.txt
           pip check
-          # Explicit CPU-only assertion immediately after install.
           python -c "import torch; assert torch.version.cuda is None and not torch.cuda.is_available(), f'CUDA detected: {torch.version.cuda}'; print('PASS: CPU-only PyTorch verified', torch.__version__)"
 
       - name: Download Qwen2.5-1.5B-Instruct-Q4_K_M GGUF and verify SHA-256
