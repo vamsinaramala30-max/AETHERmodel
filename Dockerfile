@@ -14,7 +14,12 @@ COPY requirements.txt ./
 # Install CPU-only PyTorch first, then constrain all dependency resolution to that exact build.
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \
     && python -c "import torch; assert torch.version.cuda is None and torch.__version__.endswith('+cpu'), f'Expected CPU PyTorch, got {torch.__version__} (CUDA={torch.version.cuda})'; open('/tmp/torch-cpu-constraints.txt', 'w').write('torch==' + torch.__version__ + '\n')" \
-    && pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu --constraint /tmp/torch-cpu-constraints.txt -r requirements.txt \
+    && pip install --no-cache-dir \
+        --extra-index-url https://download.pytorch.org/whl/cpu \
+        --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu \
+        --only-binary=llama-cpp-python \
+        --constraint /tmp/torch-cpu-constraints.txt \
+        -r requirements.txt \
     && python -c "import torch, chromadb; assert torch.version.cuda is None and not torch.cuda.is_available(), f'CUDA detected: {torch.version.cuda}'"
 
 COPY . ./
