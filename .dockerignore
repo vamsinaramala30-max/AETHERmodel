@@ -4,6 +4,8 @@ __pycache__
 *.pyc
 *.pyo
 *.pyd
+*.gguf
+checkpoints/
 .pytest_cache
 eval_results
 data/*.db

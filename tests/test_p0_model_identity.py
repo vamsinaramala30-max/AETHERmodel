@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 from dataclasses import replace
 import asyncio
+from types import SimpleNamespace
 
 import aether.api.server as server
 
@@ -54,6 +55,9 @@ def test_status_reports_loaded_identity_only_after_ready(monkeypatch):
 
 
 def test_models_endpoint_never_reports_failed_or_unavailable_model_as_loaded(monkeypatch):
+    key = "test-model-api-key-with-at-least-32-bytes"
+    monkeypatch.setenv("AETHER_ENV", "production")
+    monkeypatch.setenv("AETHER_MODEL_API_KEY", key)
     original_status = server._model_status.state
     original_name = server._model_status.model_name
     original_error = server._model_status.error
@@ -62,7 +66,11 @@ def test_models_endpoint_never_reports_failed_or_unavailable_model_as_loaded(mon
         server._model_status.model_name = None
         server._model_status.error = "native initialization failed"
 
-        payload = asyncio.run(server.list_models())
+        payload = asyncio.run(
+            server.list_models(
+                SimpleNamespace(headers={"X-Aether-Model-Key": key}),
+            ),
+        )
         model = payload["data"][0]
         assert model["loaded"] is False
         assert model["state"] == "FAILED"

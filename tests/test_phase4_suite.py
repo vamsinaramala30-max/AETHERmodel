@@ -212,9 +212,14 @@ def test_candidate_checkpoint_reload_and_determinism():
 # 8. Fast-Path API Conformance Tests
 # ---------------------------------------------------------------------------
 
-def test_api_serving_contracts():
+def test_api_serving_contracts(monkeypatch):
     """Verify FastAPI endpoints conform to model-independent contracts."""
+    test_key = "test-model-api-key-with-at-least-32-bytes"
+    monkeypatch.setenv("AETHER_ENV", "development")
+    monkeypatch.setenv("AETHER_MODEL_API_KEY", test_key)
+    monkeypatch.setenv("AETHER_EAGER_LOAD", "0")
     with TestClient(app, raise_server_exceptions=False) as client:
+        client.headers.update({"X-Aether-Model-Key": test_key})
         # /health
         res_health = client.get("/health")
         assert res_health.status_code == 200

@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import pytest
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,8 +50,18 @@ def gguf_engine():
 @pytest.fixture(scope="module")
 def api_client():
     """TestClient instance connected to the unified FastAPI server."""
-    with TestClient(app, raise_server_exceptions=False) as client:
-        yield client
+    test_key = "test-model-api-key-with-at-least-32-bytes"
+    with patch.dict(
+        os.environ,
+        {
+            "AETHER_ENV": "development",
+            "AETHER_MODEL_API_KEY": test_key,
+            "AETHER_EAGER_LOAD": "0",
+        },
+    ):
+        with TestClient(app, raise_server_exceptions=False) as client:
+            client.headers.update({"X-Aether-Model-Key": test_key})
+            yield client
 
 
 # ---------------------------------------------------------------------------

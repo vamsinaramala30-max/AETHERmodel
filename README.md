@@ -67,3 +67,39 @@ python -m pip install -r requirements_hf.txt
 ```bash
 python serving/server.py
 ```
+
+### Render deployment
+
+Create a Render Web Service from this repository using its `Dockerfile`; the container
+binds to `0.0.0.0` and honors Render's `PORT`. There is no checked-in Render blueprint,
+so choose the service plan and any persistent-disk mount only after the CPU/RSS benchmark
+and deployment-owner approval.
+
+Keep GGUF files out of Git and Docker build contexts. At runtime, choose one provisioning
+method:
+
+- Mount an approved persistent disk and set `AETHER_GGUF_PATH` to a writable file path on
+  that disk; or
+- Set the existing `AETHER_AUTO_DOWNLOAD=1` flag to download the pinned default Qwen
+  artifact at startup.
+
+Startup verifies an existing artifact's SHA-256 and byte size. Downloads are verified
+before use. In production, startup fails if the artifact is missing and auto-download is
+not enabled. `AETHER_GGUF_PATH` must identify the default pinned model; alternate model
+artifacts are not verified by this startup path.
+
+Set `AETHER_ENV=production` and provide `AETHER_MODEL_API_KEY` as a Render secret with at
+least 32 UTF-8 bytes; configure the same secret in BAC. Configure BAC with the model
+service's HTTPS URL. The context-size variable is `AETHER_CTX_LEN` (not
+`AETHER_CONTEXT_LENGTH`). Choose CPU thread/context settings only after benchmarking the
+approved service plan.
+
+`/health` is a liveness check. `/v1/ready` returns `503` while weights are merely
+loadable or loading, and `200` only after the inference engine is loaded. Model loading
+remains lazy: the first authenticated generation request initiates loading.
+
+After configuring the artifact path, verify it in the running container with:
+
+```bash
+python scripts/download_model.py --verify-only
+```

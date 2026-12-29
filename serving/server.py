@@ -21,13 +21,38 @@ PORT = int(
 HOST = os.environ.get("AETHER_MODEL_HOST", os.environ.get("AETHER_HOST", "0.0.0.0"))
 
 def ensure_model_weights():
+    from pathlib import Path
+
     from aether.config import settings
+    from scripts.download_model import (
+        DEFAULT_MODEL,
+        RECOMMENDED_MODELS,
+        download_model,
+        verify_file_integrity,
+    )
+
     gguf_path = settings.model.gguf_model_path
-    if not os.path.exists(gguf_path) and os.environ.get("AETHER_AUTO_DOWNLOAD", "0") == "1":
-        print(f"[AETHER MODEL] Checkpoint not found at {gguf_path}. AETHER_AUTO_DOWNLOAD=1 is active, downloading...")
-        from scripts.download_model import download_model, DEFAULT_MODEL
-        from pathlib import Path
-        download_model(DEFAULT_MODEL, Path(gguf_path))
+    model_path = Path(gguf_path)
+    model_info = RECOMMENDED_MODELS[DEFAULT_MODEL]
+
+    if model_path.is_file():
+        verify_file_integrity(
+            model_path,
+            expected_sha256=model_info.get("expected_sha256"),
+            expected_size_bytes=model_info.get("expected_size_bytes"),
+        )
+        print(f"[AETHER MODEL] Existing model integrity verified: {model_path}")
+        return
+
+    if os.environ.get("AETHER_AUTO_DOWNLOAD", "0") == "1":
+        print(f"[AETHER MODEL] Checkpoint not found at {model_path}. Downloading the verified default model...")
+        download_model(DEFAULT_MODEL, model_path)
+        return
+
+    if os.environ.get("AETHER_ENV", "production").strip().lower() in {"production", "prod"}:
+        raise FileNotFoundError(
+            f"GGUF model file not found at {model_path}; provide the verified artifact or set AETHER_AUTO_DOWNLOAD=1."
+        )
 
 def run_server(port: int = PORT, host: str = HOST):
     ensure_model_weights()

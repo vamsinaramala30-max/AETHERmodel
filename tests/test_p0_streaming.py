@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from aether.api import server
 
 
@@ -16,6 +18,126 @@ class _MockRequest:
 
     async def is_disconnected(self):
         return self._disconnected()
+
+
+def test_nonstream_timeout_holds_capacity_until_native_worker_finishes():
+    async def run():
+        worker_started = threading.Event()
+        release_worker = threading.Event()
+        semaphore = asyncio.Semaphore(1)
+        model_status = SimpleNamespace(active_generations=0)
+
+        class MockEngine:
+            def generate(self, **kwargs):
+                worker_started.set()
+                release_worker.wait(timeout=2)
+                return SimpleNamespace(success=True, text="done")
+
+        request = _MockRequest(lambda: False)
+        with (
+            patch.object(server, "_verify_auth"),
+            patch.object(server, "_check_rate_limit"),
+            patch.object(server, "_ensure_model_loaded", new=AsyncMock()),
+            patch.object(server, "_llama_engine", MockEngine()),
+            patch.object(server, "_concurrency_sem", semaphore),
+            patch.object(server, "_model_status", model_status),
+            patch.object(
+                server,
+                "settings",
+                SimpleNamespace(agent=SimpleNamespace(generation_timeout_s=0.01)),
+            ),
+        ):
+            try:
+                with pytest.raises(server.HTTPException) as error:
+                    await server.generate(
+                        server.GenerateRequest(
+                            prompt="timeout test",
+                            use_rag=False,
+                            use_memory=False,
+                        ),
+                        request,
+                    )
+                assert error.value.status_code == 504
+                assert await asyncio.to_thread(worker_started.wait, 1)
+                assert model_status.active_generations == 1
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(semaphore.acquire(), timeout=0.01)
+
+                release_worker.set()
+                for _ in range(100):
+                    if model_status.active_generations == 0:
+                        break
+                    await asyncio.sleep(0.01)
+
+                assert model_status.active_generations == 0
+                await asyncio.wait_for(semaphore.acquire(), timeout=0.1)
+                semaphore.release()
+            finally:
+                release_worker.set()
+
+    asyncio.run(run())
+
+
+def test_nonstream_disconnect_holds_capacity_until_native_worker_finishes():
+    async def run():
+        worker_started = threading.Event()
+        release_worker = threading.Event()
+        disconnected = threading.Event()
+        semaphore = asyncio.Semaphore(1)
+        model_status = SimpleNamespace(active_generations=0)
+
+        class MockEngine:
+            def generate(self, **kwargs):
+                worker_started.set()
+                release_worker.wait(timeout=2)
+                return SimpleNamespace(success=True, text="done")
+
+        with (
+            patch.object(server, "_verify_auth"),
+            patch.object(server, "_check_rate_limit"),
+            patch.object(server, "_ensure_model_loaded", new=AsyncMock()),
+            patch.object(server, "_llama_engine", MockEngine()),
+            patch.object(server, "_concurrency_sem", semaphore),
+            patch.object(server, "_model_status", model_status),
+            patch.object(
+                server,
+                "settings",
+                SimpleNamespace(agent=SimpleNamespace(generation_timeout_s=1)),
+            ),
+        ):
+            try:
+                task = asyncio.create_task(
+                    server.generate(
+                        server.GenerateRequest(
+                            prompt="disconnect test",
+                            use_rag=False,
+                            use_memory=False,
+                        ),
+                        _MockRequest(lambda: disconnected.is_set()),
+                    ),
+                )
+                assert await asyncio.to_thread(worker_started.wait, 1)
+                disconnected.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=1)
+
+                assert model_status.active_generations == 1
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(semaphore.acquire(), timeout=0.01)
+
+                release_worker.set()
+                for _ in range(100):
+                    if model_status.active_generations == 0:
+                        break
+                    await asyncio.sleep(0.01)
+
+                assert model_status.active_generations == 0
+                await asyncio.wait_for(semaphore.acquire(), timeout=0.1)
+                semaphore.release()
+            finally:
+                release_worker.set()
+
+    asyncio.run(run())
 
 
 @asynccontextmanager
@@ -103,7 +225,9 @@ def test_stream_surfaces_generation_exception_and_terminates_sse():
 
         error = json.loads(chunks[0].removeprefix("data: ").strip())
         assert error["error"] == "mock generation failure"
-        assert chunks[-1] == "data: [DONE]\n\n"
+        assert error["code"] == "GENERATION_FAILED"
+        assert error["finish_reason"] == "error"
+        assert all(chunk != "data: [DONE]\n\n" for chunk in chunks)
 
     asyncio.run(run())
 
@@ -119,7 +243,9 @@ def test_stream_reports_unexpected_clean_producer_end():
 
         error = json.loads(chunks[0].removeprefix("data: ").strip())
         assert error["error"] == "Generation stream ended without a completion event."
-        assert chunks[-1] == "data: [DONE]\n\n"
+        assert error["code"] == "INCOMPLETE_STREAM"
+        assert error["finish_reason"] == "error"
+        assert all(chunk != "data: [DONE]\n\n" for chunk in chunks)
 
     asyncio.run(run())
 
@@ -230,6 +356,74 @@ def test_closing_stream_sets_abort_and_releases_generation_slot():
             assert await asyncio.to_thread(producer_stopped.wait, 1)
             assert model_status.active_generations == 0
             await asyncio.wait_for(semaphore.acquire(), timeout=0.1)
+            semaphore.release()
+
+    asyncio.run(run())
+
+
+def test_closing_at_initial_heartbeat_releases_generation_slot_once():
+    async def run():
+        class MockEngine:
+            def stream_generate(self, **kwargs):
+                return iter(())
+
+        async with _open_stream(MockEngine()) as (response, semaphore, model_status):
+            iterator = response.body_iterator.__aiter__()
+            assert await iterator.__anext__() == ": loading\n\n"
+            await iterator.aclose()
+            await response.background()
+
+            assert model_status.active_generations == 0
+            await asyncio.wait_for(semaphore.acquire(), timeout=0.1)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(semaphore.acquire(), timeout=0.01)
+            semaphore.release()
+
+    asyncio.run(run())
+
+
+def test_cancellation_during_model_load_releases_generation_slot_once():
+    async def run():
+        load_started = asyncio.Event()
+        never_finish_load = asyncio.Event()
+
+        async def slow_load():
+            load_started.set()
+            await never_finish_load.wait()
+
+        class MockEngine:
+            def stream_generate(self, **kwargs):
+                return iter(())
+
+        semaphore = asyncio.Semaphore(1)
+        model_status = SimpleNamespace(active_generations=0)
+        with (
+            patch.object(server, "_verify_auth"),
+            patch.object(server, "_check_rate_limit"),
+            patch.object(server, "_ensure_model_loaded", slow_load),
+            patch.object(server, "_llama_engine", MockEngine()),
+            patch.object(server, "_concurrency_sem", semaphore),
+            patch.object(server, "_model_status", model_status),
+        ):
+            response = await server.stream_generate(
+                server.GenerateRequest(prompt="stream test"),
+                _MockRequest(lambda: False),
+            )
+            iterator = response.body_iterator.__aiter__()
+            assert await iterator.__anext__() == ": loading\n\n"
+
+            load_task = asyncio.create_task(iterator.__anext__())
+            await asyncio.wait_for(load_started.wait(), timeout=1)
+            load_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await load_task
+            await iterator.aclose()
+            await response.background()
+
+            assert model_status.active_generations == 0
+            await asyncio.wait_for(semaphore.acquire(), timeout=0.1)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(semaphore.acquire(), timeout=0.01)
             semaphore.release()
 
     asyncio.run(run())
