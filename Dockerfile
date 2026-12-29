@@ -3,6 +3,7 @@ FROM python:3.11-slim
 WORKDIR /app
 
 ENV GGML_CUDA=OFF
+ENV CMAKE_BUILD_PARALLEL_LEVEL=1
 
 # Install health-check and model-download utilities
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -12,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY requirements.txt ./
 # Install CPU-only PyTorch first, then constrain all dependency resolution to that exact build.
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch==2.13.0+cpu" \
     && python -c "import torch; assert torch.version.cuda is None and torch.__version__.endswith('+cpu'), f'Expected CPU PyTorch, got {torch.__version__} (CUDA={torch.version.cuda})'; open('/tmp/torch-cpu-constraints.txt', 'w').write('torch==' + torch.__version__ + '\n')" \
     && pip install --no-cache-dir \
         --extra-index-url https://download.pytorch.org/whl/cpu \

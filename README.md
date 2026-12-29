@@ -30,8 +30,16 @@ python -m pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-### CPU benchmark
+For production Docker builds, use the repository `Dockerfile`. It installs CPU-only
+PyTorch, constrains dependency resolution to that build, and requires a prebuilt
+`llama-cpp-python` wheel rather than compiling it during deployment. Do not install
+`requirements_hf.txt` in the serving image; it is the separate Hugging Face training
+stack, and its generic PyTorch plus CUDA-only `bitsandbytes` dependencies are not needed
+for GGUF inference. The serving `requirements.txt` also pins the verified CPU PyTorch
+build and configures the CPU wheel indexes so direct installs cannot pull CUDA PyTorch
+or compile llama.cpp from source.
 
+### CPU benchmark
 The benchmark manifest includes the production stack plus benchmark tooling. For a local
 CPU-only run, install CPU PyTorch first and verify the final install:
 

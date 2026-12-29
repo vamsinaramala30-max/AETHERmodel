@@ -1,4 +1,10 @@
 # AETHER MODEL Dependencies
+# CPU-only serving dependencies; never resolve PyTorch from the default PyPI build.
+--extra-index-url https://download.pytorch.org/whl/cpu
+--extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+--only-binary=llama-cpp-python
+
+torch==2.13.0+cpu
 numpy>=1.20.0
 llama-cpp-python==0.3.38
 fastapi>=0.115.0
